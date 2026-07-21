@@ -1,0 +1,669 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FlowKE — Personal Finance Manager</title>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/prop-types@15/prop-types.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-is@18/umd/react-is.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
+<script crossorigin src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+<style>
+  html, body { margin:0; padding:0; background:#0A0F1E; }
+  * { box-sizing: border-box; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+  window.addEventListener("error", function (e) {
+    var root = document.getElementById("root");
+    if (root && !root.hasChildNodes()) {
+      root.innerHTML = '<div style="color:#E8EDF5;background:#0A0F1E;font-family:sans-serif;padding:24px;">' +
+        '<h2 style="color:#FF4D6A;">FlowKE failed to load</h2>' +
+        '<p>' + (e.message || "Unknown error") + '</p>' +
+        '<p style="color:#6B7A99;font-size:13px;">This usually means a CDN script (React, Recharts, or Babel) didn\'t load — check your internet connection and try refreshing.</p>' +
+        '</div>';
+    }
+  });
+</script>
+<script type="text/babel" data-presets="react">
+const { useState, useMemo, useEffect } = React;
+const {
+  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
+  PieChart, Pie, Cell, LineChart, Line, CartesianGrid, Legend
+} = Recharts;
+
+const CATEGORIES = {
+  income: ["Salary", "Freelance", "Trading Profit", "Business", "Investment", "Other Income"],
+  expense: ["Food & Dining", "Transport", "Rent/Housing", "Utilities", "Healthcare", "Entertainment", "Shopping", "Education", "Savings", "Other Expense"],
+};
+const FUNDS = ["Main Wallet", "Trading Account", "Savings", "Emergency Fund"];
+const C = {
+  bg: "#0A0F1E", surface: "#111827", card: "#1A2235", border: "#1F2D45",
+  accent: "#00D4AA", accentDim: "#00D4AA22", red: "#FF4D6A", redDim: "#FF4D6A22",
+  yellow: "#FFB627", text: "#E8EDF5", muted: "#6B7A99", white: "#FFFFFF",
+};
+const PIE_COLORS = ["#00D4AA","#FF4D6A","#FFB627","#7C83FD","#FF6B9D","#00C9FF","#F7971E","#43E97B"];
+const fmt = (n) => new Intl.NumberFormat("en-KE", { style: "currency", currency: "KES", maximumFractionDigits: 0 }).format(n);
+const fmtShort = (n) => n >= 1000 ? `${(n/1000).toFixed(0)}K` : n;
+const today = () => new Date().toISOString().slice(0, 10);
+const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+
+const fundIcons = { "Main Wallet": "👛", "Trading Account": "📈", "Savings": "🏦", "Emergency Fund": "🛡️" };
+const categoryIcons = { "Food & Dining":"🍽️","Transport":"🚗","Rent/Housing":"🏠","Utilities":"⚡","Healthcare":"💊","Entertainment":"🎮","Shopping":"🛍️","Education":"📚","Savings":"💰","Trading Profit":"📈","Salary":"💼","Freelance":"🧑‍💻","Business":"🏢","Investment":"💹","Other Income":"💵","Other Expense":"💸" };
+
+// ── Persistence helpers (browser localStorage) ───────────────────
+const STORAGE_KEY = "flowke-data";
+const loadSaved = () => {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
+const saveData = (data) => {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // storage unavailable (e.g. sandboxed preview) — fail silently
+  }
+};
+
+// ── Fund effect helper: how a transaction moves its fund's balance ──
+const fundDelta = (tx) => tx.type === "income" ? tx.amount : -tx.amount;
+
+// ── Tooltip styles ──────────────────────────────────────────────
+const CustomTooltip = ({ active, payload, label }) => {
+  if (!active || !payload?.length) return null;
+  return (
+    <div style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 10, padding: "10px 14px" }}>
+      <div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>{label}</div>
+      {payload.map((p, i) => (
+        <div key={i} style={{ fontSize: 13, fontWeight: 700, color: p.color }}>{p.name}: {fmt(p.value)}</div>
+      ))}
+    </div>
+  );
+};
+
+function App() {
+  const saved = loadSaved();
+  const [transactions, setTransactions] = useState(saved?.transactions || []);
+  const [fundBalances, setFundBalances] = useState(saved?.fundBalances || { "Main Wallet": 0, "Trading Account": 0, "Savings": 0, "Emergency Fund": 0 });
+  const [budgets, setBudgets] = useState(saved?.budgets || {});
+  const [view, setView] = useState("dashboard");
+  const [form, setForm] = useState({ type: "expense", amount: "", category: CATEGORIES.expense[0], fund: FUNDS[0], note: "", date: today() });
+  const [editingId, setEditingId] = useState(null);
+  const [fundForm, setFundForm] = useState({ fund: FUNDS[0], amount: "", action: "set" });
+  const [budgetForm, setBudgetForm] = useState({ category: CATEGORIES.expense[0], amount: "" });
+  const [filterType, setFilterType] = useState("all");
+  const [toast, setToast] = useState(null);
+  const [analyticsRange, setAnalyticsRange] = useState("6m"); // 1m 3m 6m all
+
+  const showToast = (msg, color = C.accent, action = null) => {
+    setToast({ msg, color, action });
+    setTimeout(() => setToast(null), action ? 4000 : 2500);
+  };
+
+  // ── Persist on every change ───────────────────────────────────
+  useEffect(() => {
+    saveData({ transactions, fundBalances, budgets });
+  }, [transactions, fundBalances, budgets]);
+
+  // ── Derived totals ───────────────────────────────────────────
+  const totalIncome  = useMemo(() => transactions.filter(t => t.type === "income").reduce((s,t) => s+t.amount, 0), [transactions]);
+  const totalExpense = useMemo(() => transactions.filter(t => t.type === "expense").reduce((s,t) => s+t.amount, 0), [transactions]);
+  const netFlow      = totalIncome - totalExpense;
+  const totalFunds   = Object.values(fundBalances).reduce((a,b) => a+b, 0);
+
+  // ── Monthly bar data ─────────────────────────────────────────
+  const monthlyData = useMemo(() => {
+    const map = {};
+    const now = new Date();
+    const monthsBack = analyticsRange === "1m" ? 1 : analyticsRange === "3m" ? 3 : analyticsRange === "6m" ? 6 : 12;
+    for (let i = monthsBack - 1; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const key = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`;
+      map[key] = { month: MONTH_NAMES[d.getMonth()], income: 0, expense: 0 };
+    }
+    transactions.forEach(t => {
+      const key = t.date.slice(0, 7);
+      if (map[key]) map[key][t.type === "income" ? "income" : "expense"] += t.amount;
+    });
+    return Object.values(map);
+  }, [transactions, analyticsRange]);
+
+  // ── Category pie data ────────────────────────────────────────
+  const pieData = useMemo(() => {
+    const map = {};
+    transactions.filter(t => t.type === "expense").forEach(t => { map[t.category] = (map[t.category]||0) + t.amount; });
+    return Object.entries(map).map(([name, value]) => ({ name, value })).sort((a,b) => b.value - a.value);
+  }, [transactions]);
+
+  // ── Daily line data (last 14 days) ───────────────────────────
+  const lineData = useMemo(() => {
+    const days = [];
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(); d.setDate(d.getDate() - i);
+      const key = d.toISOString().slice(0,10);
+      days.push({ day: `${d.getDate()}/${d.getMonth()+1}`, date: key, net: 0 });
+    }
+    transactions.forEach(t => {
+      const entry = days.find(d => d.date === t.date);
+      if (entry) entry.net += t.type === "income" ? t.amount : -t.amount;
+    });
+    // cumulate
+    let running = 0;
+    return days.map(d => { running += d.net; return { ...d, cumulative: running }; });
+  }, [transactions]);
+
+  // ── Fund allocation pie ──────────────────────────────────────
+  const fundPieData = useMemo(() =>
+    FUNDS.map(f => ({ name: f, value: fundBalances[f] })).filter(f => f.value > 0),
+  [fundBalances]);
+
+  // ── This month's spend per category (for budgets) ────────────
+  const monthSpendByCategory = useMemo(() => {
+    const key = today().slice(0, 7);
+    const map = {};
+    transactions.filter(t => t.type === "expense" && t.date.slice(0,7) === key)
+      .forEach(t => { map[t.category] = (map[t.category]||0) + t.amount; });
+    return map;
+  }, [transactions]);
+
+  // ── Savings rate ─────────────────────────────────────────────
+  const savingsRate = totalIncome > 0 ? Math.max(0, ((totalIncome - totalExpense) / totalIncome) * 100) : 0;
+
+  // ── Actions ──────────────────────────────────────────────────
+  const handleAddTransaction = () => {
+    const amt = parseFloat(form.amount);
+    if (!amt || amt <= 0) return showToast("Enter a valid amount", C.red);
+    const newTx = { type: form.type, amount: amt, category: form.category, fund: form.fund, note: form.note, date: form.date };
+
+    if (editingId) {
+      const oldTx = transactions.find(t => t.id === editingId);
+      setTransactions(prev => prev.map(t => t.id === editingId ? { ...newTx, id: editingId } : t));
+      setFundBalances(prev => {
+        const next = { ...prev };
+        if (oldTx) next[oldTx.fund] = (next[oldTx.fund]||0) - fundDelta(oldTx);
+        next[newTx.fund] = (next[newTx.fund]||0) + fundDelta(newTx);
+        return next;
+      });
+      showToast("Transaction updated ✓");
+      setEditingId(null);
+    } else {
+      const txWithId = { ...newTx, id: Date.now() };
+      setTransactions(prev => [...prev, txWithId]);
+      setFundBalances(prev => ({ ...prev, [newTx.fund]: (prev[newTx.fund]||0) + fundDelta(newTx) }));
+      showToast(`${form.type === "income" ? "Income" : "Expense"} recorded ✓`);
+    }
+    setForm(f => ({ ...f, amount: "", note: "", date: today() }));
+  };
+
+  const startEdit = (tx) => {
+    setForm({ type: tx.type, amount: String(tx.amount), category: tx.category, fund: tx.fund, note: tx.note || "", date: tx.date });
+    setEditingId(tx.id);
+    setView("add");
+  };
+
+  const cancelEdit = () => {
+    setEditingId(null);
+    setForm(f => ({ ...f, amount: "", note: "", date: today() }));
+  };
+
+  const handleFundUpdate = () => {
+    const amt = parseFloat(fundForm.amount);
+    if (!amt || amt <= 0) return showToast("Enter a valid amount", C.red);
+    setFundBalances(prev => {
+      const cur = prev[fundForm.fund]||0;
+      return { ...prev, [fundForm.fund]: fundForm.action==="set"?amt:fundForm.action==="add"?cur+amt:Math.max(0,cur-amt) };
+    });
+    showToast(`${fundForm.fund} updated ✓`);
+    setFundForm(f => ({ ...f, amount: "" }));
+  };
+
+  const handleSetBudget = () => {
+    const amt = parseFloat(budgetForm.amount);
+    if (!amt || amt <= 0) return showToast("Enter a valid amount", C.red);
+    setBudgets(prev => ({ ...prev, [budgetForm.category]: amt }));
+    showToast("Budget set ✓");
+    setBudgetForm(f => ({ ...f, amount: "" }));
+  };
+  const removeBudget = (cat) => setBudgets(prev => { const next = { ...prev }; delete next[cat]; return next; });
+
+  const undoDelete = (tx) => {
+    setTransactions(prev => [...prev, tx]);
+    setFundBalances(prev => ({ ...prev, [tx.fund]: (prev[tx.fund]||0) + fundDelta(tx) }));
+    showToast("Restored ✓");
+  };
+
+  const deleteTransaction = (id) => {
+    const tx = transactions.find(t => t.id === id);
+    if (!tx) return;
+    setTransactions(prev => prev.filter(t => t.id!==id));
+    setFundBalances(prev => ({ ...prev, [tx.fund]: (prev[tx.fund]||0) - fundDelta(tx) }));
+    showToast("Transaction removed", C.yellow, () => undoDelete(tx));
+  };
+
+  const exportCSV = () => {
+    if (transactions.length === 0) return showToast("No transactions to export", C.yellow);
+    try {
+      const header = ["Date","Type","Category","Fund","Amount (KES)","Note"];
+      const rows = [...transactions].sort((a,b) => a.date.localeCompare(b.date))
+        .map(t => [t.date, t.type, t.category, t.fund, t.amount, (t.note||"").replace(/,/g, ";")]);
+      const csv = [header, ...rows].map(r => r.join(",")).join("\n");
+      const blob = new Blob([csv], { type: "text/csv" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `flowke-transactions-${today()}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast("CSV exported ✓");
+    } catch {
+      showToast("Export unavailable here", C.red);
+    }
+  };
+
+  const filteredTx = [...transactions].filter(t => filterType==="all"||t.type===filterType).reverse();
+  const recentTx = [...transactions].reverse().slice(0,5);
+
+  // ── Styles ───────────────────────────────────────────────────
+  const s = {
+    app:      { background: C.bg, minHeight:"100vh", fontFamily:"'Inter','SF Pro Display',system-ui,sans-serif", color:C.text, paddingBottom:80 },
+    header:   { padding:"20px 20px 16px", borderBottom:`1px solid ${C.border}` },
+    nav:      { display:"flex", gap:4, background:C.surface, borderRadius:12, padding:4, margin:"16px 16px 0", overflowX:"auto" },
+    navBtn:   (a) => ({ flex:1, padding:"8px 4px", borderRadius:8, border:"none", cursor:"pointer", fontSize:11, fontWeight:700, background:a?C.card:"transparent", color:a?C.text:C.muted, transition:"all 0.2s", whiteSpace:"nowrap" }),
+    page:     { padding:"16px 16px 0" },
+    card:     { background:C.card, borderRadius:16, padding:16, border:`1px solid ${C.border}`, marginBottom:12 },
+    heroCard: { background:"linear-gradient(135deg,#0D2137 0%,#0A1628 100%)", borderRadius:20, padding:20, border:`1px solid ${C.border}`, marginBottom:14, position:"relative", overflow:"hidden" },
+    heroLabel:{ fontSize:11, color:C.muted, letterSpacing:1, textTransform:"uppercase", marginBottom:4 },
+    heroAmt:  (c) => ({ fontSize:32, fontWeight:800, letterSpacing:"-1px", color:c }),
+    statRow:  { display:"flex", gap:10, marginBottom:12 },
+    statCard: (col) => ({ flex:1, background:C.card, borderRadius:14, padding:14, border:`1px solid ${col}33` }),
+    statLbl:  { fontSize:10, color:C.muted, textTransform:"uppercase", letterSpacing:0.8, marginBottom:4 },
+    statVal:  (col) => ({ fontSize:18, fontWeight:700, color:col }),
+    secTitle: { fontSize:12, fontWeight:700, color:C.muted, textTransform:"uppercase", letterSpacing:0.8, marginBottom:12 },
+    txRow:    { display:"flex", justifyContent:"space-between", alignItems:"center", paddingBottom:12, marginBottom:12, borderBottom:`1px solid ${C.border}` },
+    txLeft:   { display:"flex", alignItems:"center", gap:10 },
+    txIcon:   (t) => ({ width:36, height:36, borderRadius:10, background:t==="income"?C.accentDim:C.redDim, display:"flex", alignItems:"center", justifyContent:"center", fontSize:14 }),
+    txName:   { fontSize:13, fontWeight:600, color:C.text },
+    txDate:   { fontSize:11, color:C.muted },
+    txAmt:    (t) => ({ fontSize:14, fontWeight:700, color:t==="income"?C.accent:C.red }),
+    fmGrp:    { marginBottom:14 },
+    lbl:      { fontSize:12, color:C.muted, marginBottom:6, display:"block", fontWeight:600 },
+    input:    { width:"100%", background:C.surface, border:`1px solid ${C.border}`, borderRadius:10, padding:"12px 14px", color:C.text, fontSize:15, outline:"none", boxSizing:"border-box" },
+    select:   { width:"100%", background:C.surface, border:`1px solid ${C.border}`, borderRadius:10, padding:"12px 14px", color:C.text, fontSize:14, outline:"none", boxSizing:"border-box" },
+    typeRow:  { display:"flex", gap:8, marginBottom:14 },
+    typeBtn:  (a,c) => ({ flex:1, padding:"10px", borderRadius:10, border:`1px solid ${a?c:C.border}`, background:a?`${c}22`:"transparent", color:a?c:C.muted, fontWeight:700, cursor:"pointer", fontSize:12 }),
+    btn:      (c=C.accent) => ({ width:"100%", padding:"14px", borderRadius:12, border:"none", background:c, color:c===C.accent?"#001A14":C.white, fontWeight:700, fontSize:15, cursor:"pointer", marginTop:4 }),
+    secBtn:   { width:"100%", padding:"12px", borderRadius:12, border:`1px solid ${C.border}`, background:"transparent", color:C.muted, fontWeight:700, fontSize:13, cursor:"pointer", marginTop:8 },
+    fundCard: { display:"flex", justifyContent:"space-between", alignItems:"center", background:C.card, borderRadius:14, padding:"14px 16px", border:`1px solid ${C.border}`, marginBottom:8 },
+    bar:      { height:5, background:C.border, borderRadius:3, marginTop:6, overflow:"hidden" },
+    barFill:  (pct,c) => ({ height:"100%", width:`${pct}%`, background:c, borderRadius:3 }),
+    rangePill:(a) => ({ padding:"5px 12px", borderRadius:20, border:`1px solid ${a?C.accent:C.border}`, background:a?C.accentDim:"transparent", color:a?C.accent:C.muted, fontSize:11, fontWeight:700, cursor:"pointer" }),
+    exportBtn:{ padding:"6px 14px", borderRadius:20, border:`1px solid ${C.accent}`, background:C.accentDim, color:C.accent, fontSize:11, fontWeight:700, cursor:"pointer", whiteSpace:"nowrap" },
+    toast:    (c) => ({ position:"fixed", bottom:90, left:"50%", transform:"translateX(-50%)", background:c, color:c===C.yellow?"#1A0A00":"#001A14", padding:"10px 20px", borderRadius:30, fontWeight:700, fontSize:13, zIndex:999, whiteSpace:"nowrap", display:"flex", alignItems:"center", gap:12 }),
+    toastUndo:{ background:"rgba(0,0,0,0.2)", border:"none", borderRadius:16, padding:"4px 10px", fontWeight:800, fontSize:12, cursor:"pointer", color:"inherit" },
+    delBtn:   { background:"none", border:"none", color:C.muted, cursor:"pointer", fontSize:16, padding:"2px 6px" },
+    dot:      { width:80, height:80, borderRadius:"50%", background:`${C.accent}15`, position:"absolute", top:-20, right:-20 },
+    chartWrap:{ width:"100%", height:180 },
+  };
+
+  return (
+    <div style={s.app}>
+      {/* Header */}
+      <div style={s.header}>
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center" }}>
+          <div>
+            <div style={{ fontSize:20, fontWeight:700, color:C.white, letterSpacing:"-0.5px" }}>Flow<span style={{ color:C.accent }}>KE</span></div>
+            <div style={{ fontSize:12, color:C.muted, marginTop:2 }}>Personal Finance Manager</div>
+          </div>
+          <div style={{ textAlign:"right" }}>
+            <div style={{ fontSize:11, color:C.muted }}>Total Assets</div>
+            <div style={{ fontSize:18, fontWeight:800, color:C.accent }}>{fmt(totalFunds)}</div>
+          </div>
+        </div>
+      </div>
+
+      {/* Nav */}
+      <div style={s.nav}>
+        {[["dashboard","📊 Overview"],["analytics","📈 Analytics"],["add","➕ Record"],["funds","💼 Funds"],["budgets","🎯 Budgets"],["history","🗂 History"]].map(([v,label]) => (
+          <button key={v} style={s.navBtn(view===v)} onClick={() => { if (v !== "add") cancelEdit(); setView(v); }}>{label}</button>
+        ))}
+      </div>
+
+      {/* ── DASHBOARD ── */}
+      {view === "dashboard" && (
+        <div style={s.page}>
+          <div style={s.heroCard}>
+            <div style={s.dot} />
+            <div style={s.heroLabel}>Net Cash Flow</div>
+            <div style={s.heroAmt(netFlow>=0?C.accent:C.red)}>{netFlow>=0?"+":""}{fmt(netFlow)}</div>
+            <div style={{ fontSize:12, color:C.muted, marginTop:4 }}>Income minus all expenses</div>
+          </div>
+          <div style={s.statRow}>
+            <div style={s.statCard(C.accent)}><div style={s.statLbl}>Income</div><div style={s.statVal(C.accent)}>{fmt(totalIncome)}</div></div>
+            <div style={s.statCard(C.red)}><div style={s.statLbl}>Expenses</div><div style={s.statVal(C.red)}>{fmt(totalExpense)}</div></div>
+          </div>
+          <div style={s.statRow}>
+            <div style={s.statCard(C.yellow)}><div style={s.statLbl}>Savings Rate</div><div style={s.statVal(C.yellow)}>{savingsRate.toFixed(0)}%</div></div>
+            <div style={s.statCard(C.accent)}><div style={s.statLbl}>Transactions</div><div style={s.statVal(C.accent)}>{transactions.length}</div></div>
+          </div>
+
+          {/* Mini monthly bar */}
+          {transactions.length > 0 && (
+            <div style={s.card}>
+              <div style={s.secTitle}>This Period — Income vs Expense</div>
+              <div style={s.chartWrap}>
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={monthlyData} barGap={2}>
+                    <XAxis dataKey="month" tick={{ fill:C.muted, fontSize:10 }} axisLine={false} tickLine={false} />
+                    <YAxis tickFormatter={fmtShort} tick={{ fill:C.muted, fontSize:10 }} axisLine={false} tickLine={false} width={38} />
+                    <Tooltip content={<CustomTooltip />} />
+                    <Bar dataKey="income" name="Income" fill={C.accent} radius={[4,4,0,0]} />
+                    <Bar dataKey="expense" name="Expense" fill={C.red} radius={[4,4,0,0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          )}
+
+          {/* Recent */}
+          <div style={s.card}>
+            <div style={s.secTitle}>Recent Activity</div>
+            {recentTx.length === 0 ? (
+              <div style={{ textAlign:"center", padding:"30px 0", color:C.muted }}>
+                <div style={{ fontSize:32, marginBottom:8 }}>📭</div>
+                <div>No transactions yet. Tap <b>Record</b>.</div>
+              </div>
+            ) : recentTx.map(tx => (
+              <div key={tx.id} style={{ ...s.txRow, cursor:"pointer" }} onClick={() => startEdit(tx)}>
+                <div style={s.txLeft}>
+                  <div style={s.txIcon(tx.type)}>{categoryIcons[tx.category]||"•"}</div>
+                  <div>
+                    <div style={s.txName}>{tx.category}</div>
+                    <div style={s.txDate}>{tx.date} · {tx.fund}</div>
+                  </div>
+                </div>
+                <div style={s.txAmt(tx.type)}>{tx.type==="income"?"+":"-"}{fmt(tx.amount)}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ── ANALYTICS ── */}
+      {view === "analytics" && (
+        <div style={s.page}>
+          {/* Range selector */}
+          <div style={{ display:"flex", gap:8, marginBottom:14 }}>
+            {[["1m","1M"],["3m","3M"],["6m","6M"],["all","All"]].map(([v,l]) => (
+              <button key={v} style={s.rangePill(analyticsRange===v)} onClick={() => setAnalyticsRange(v)}>{l}</button>
+            ))}
+          </div>
+
+          {transactions.length === 0 ? (
+            <div style={{ textAlign:"center", padding:"60px 20px", color:C.muted }}>
+              <div style={{ fontSize:48, marginBottom:12 }}>📊</div>
+              <div style={{ fontSize:15, fontWeight:600, color:C.text, marginBottom:6 }}>No data yet</div>
+              <div>Add some transactions to see charts here.</div>
+            </div>
+          ) : (
+            <>
+              {/* Monthly Income vs Expense */}
+              <div style={s.card}>
+                <div style={s.secTitle}>Monthly Income vs Expense</div>
+                <div style={s.chartWrap}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={monthlyData} barGap={3}>
+                      <CartesianGrid strokeDasharray="3 3" stroke={C.border} vertical={false} />
+                      <XAxis dataKey="month" tick={{ fill:C.muted, fontSize:10 }} axisLine={false} tickLine={false} />
+                      <YAxis tickFormatter={fmtShort} tick={{ fill:C.muted, fontSize:10 }} axisLine={false} tickLine={false} width={40} />
+                      <Tooltip content={<CustomTooltip />} />
+                      <Legend wrapperStyle={{ fontSize:11, color:C.muted }} />
+                      <Bar dataKey="income" name="Income" fill={C.accent} radius={[4,4,0,0]} />
+                      <Bar dataKey="expense" name="Expense" fill={C.red} radius={[4,4,0,0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              {/* Cumulative net line */}
+              <div style={s.card}>
+                <div style={s.secTitle}>14-Day Cumulative Net Flow</div>
+                <div style={s.chartWrap}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={lineData}>
+                      <CartesianGrid strokeDasharray="3 3" stroke={C.border} vertical={false} />
+                      <XAxis dataKey="day" tick={{ fill:C.muted, fontSize:9 }} axisLine={false} tickLine={false} interval={2} />
+                      <YAxis tickFormatter={fmtShort} tick={{ fill:C.muted, fontSize:10 }} axisLine={false} tickLine={false} width={40} />
+                      <Tooltip content={<CustomTooltip />} />
+                      <Line type="monotone" dataKey="cumulative" name="Net Flow" stroke={C.accent} strokeWidth={2.5} dot={false} activeDot={{ r:5, fill:C.accent }} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              {/* Spending donut */}
+              {pieData.length > 0 && (
+                <div style={s.card}>
+                  <div style={s.secTitle}>Spending by Category</div>
+                  <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+                    <div style={{ width:140, height:140, flexShrink:0 }}>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <PieChart>
+                          <Pie data={pieData} cx="50%" cy="50%" innerRadius={38} outerRadius={60} paddingAngle={3} dataKey="value">
+                            {pieData.map((_, i) => <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />)}
+                          </Pie>
+                          <Tooltip formatter={(v) => fmt(v)} />
+                        </PieChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <div style={{ flex:1, minWidth:0 }}>
+                      {pieData.slice(0,6).map((d,i) => (
+                        <div key={d.name} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:8 }}>
+                          <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+                            <div style={{ width:8, height:8, borderRadius:"50%", background:PIE_COLORS[i%PIE_COLORS.length], flexShrink:0 }} />
+                            <span style={{ fontSize:11, color:C.text, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis", maxWidth:90 }}>{d.name}</span>
+                          </div>
+                          <span style={{ fontSize:11, fontWeight:700, color:C.red }}>{fmt(d.value)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Fund allocation donut */}
+              {fundPieData.length > 0 && (
+                <div style={s.card}>
+                  <div style={s.secTitle}>Fund Allocation</div>
+                  <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+                    <div style={{ width:140, height:140, flexShrink:0 }}>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <PieChart>
+                          <Pie data={fundPieData} cx="50%" cy="50%" innerRadius={38} outerRadius={60} paddingAngle={3} dataKey="value">
+                            {fundPieData.map((_, i) => <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />)}
+                          </Pie>
+                          <Tooltip formatter={(v) => fmt(v)} />
+                        </PieChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <div style={{ flex:1, minWidth:0 }}>
+                      {fundPieData.map((d,i) => (
+                        <div key={d.name} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:8 }}>
+                          <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+                            <div style={{ width:8, height:8, borderRadius:"50%", background:PIE_COLORS[i%PIE_COLORS.length], flexShrink:0 }} />
+                            <span style={{ fontSize:11, color:C.text }}>{fundIcons[d.name]} {d.name}</span>
+                          </div>
+                          <span style={{ fontSize:11, fontWeight:700, color:C.accent }}>{totalFunds>0?((d.value/totalFunds)*100).toFixed(0):0}%</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Key stats */}
+              <div style={s.card}>
+                <div style={s.secTitle}>Key Metrics</div>
+                {[
+                  ["Savings Rate", `${savingsRate.toFixed(1)}%`, C.yellow],
+                  ["Avg Monthly Income", fmt(totalIncome / Math.max(monthlyData.length,1)), C.accent],
+                  ["Avg Monthly Expense", fmt(totalExpense / Math.max(monthlyData.length,1)), C.red],
+                  ["Total Transactions", transactions.length, C.text],
+                ].map(([label, val, col]) => (
+                  <div key={label} style={{ display:"flex", justifyContent:"space-between", paddingBottom:10, marginBottom:10, borderBottom:`1px solid ${C.border}` }}>
+                    <span style={{ fontSize:13, color:C.muted }}>{label}</span>
+                    <span style={{ fontSize:14, fontWeight:700, color:col }}>{val}</span>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ── ADD ── */}
+      {view === "add" && (
+        <div style={s.page}>
+          <div style={s.card}>
+            <div style={{ fontSize:16, fontWeight:700, marginBottom:16 }}>{editingId ? "Edit Transaction" : "Record Transaction"}</div>
+            <div style={s.typeRow}>
+              <button style={s.typeBtn(form.type==="expense",C.red)} onClick={() => setForm(f => ({...f,type:"expense",category:CATEGORIES.expense[0]}))}>↑ Expense</button>
+              <button style={s.typeBtn(form.type==="income",C.accent)} onClick={() => setForm(f => ({...f,type:"income",category:CATEGORIES.income[0]}))}>↓ Income</button>
+            </div>
+            <div style={s.fmGrp}><label style={s.lbl}>Amount (KES)</label><input style={s.input} type="number" placeholder="0.00" value={form.amount} onChange={e => setForm(f=>({...f,amount:e.target.value}))} /></div>
+            <div style={s.fmGrp}><label style={s.lbl}>Category</label><select style={s.select} value={form.category} onChange={e => setForm(f=>({...f,category:e.target.value}))}>{CATEGORIES[form.type].map(c=><option key={c}>{c}</option>)}</select></div>
+            <div style={s.fmGrp}><label style={s.lbl}>Fund</label><select style={s.select} value={form.fund} onChange={e => setForm(f=>({...f,fund:e.target.value}))}>{FUNDS.map(f=><option key={f}>{f}</option>)}</select></div>
+            <div style={s.fmGrp}><label style={s.lbl}>Date</label><input style={s.input} type="date" value={form.date} onChange={e => setForm(f=>({...f,date:e.target.value}))} /></div>
+            <div style={s.fmGrp}><label style={s.lbl}>Note (optional)</label><input style={s.input} type="text" placeholder="e.g. Nairobi lunch, Mpesa…" value={form.note} onChange={e => setForm(f=>({...f,note:e.target.value}))} /></div>
+            <button style={s.btn(form.type==="income"?C.accent:C.red)} onClick={handleAddTransaction}>{editingId ? "Update Transaction" : "Save Transaction"}</button>
+            {editingId && <button style={s.secBtn} onClick={cancelEdit}>Cancel Edit</button>}
+          </div>
+        </div>
+      )}
+
+      {/* ── FUNDS ── */}
+      {view === "funds" && (
+        <div style={s.page}>
+          <div style={s.card}>
+            <div style={{ fontSize:16, fontWeight:700, marginBottom:4 }}>Update Fund Balance</div>
+            <div style={{ fontSize:12, color:C.muted, marginBottom:16 }}>Set, add, or withdraw from your accounts — separate from recorded transactions</div>
+            <div style={s.fmGrp}><label style={s.lbl}>Fund</label><select style={s.select} value={fundForm.fund} onChange={e => setFundForm(f=>({...f,fund:e.target.value}))}>{FUNDS.map(f=><option key={f}>{f}</option>)}</select></div>
+            <div style={s.typeRow}>
+              {[["set","Set"],["add","Add"],["subtract","Withdraw"]].map(([v,l]) => (
+                <button key={v} style={s.typeBtn(fundForm.action===v,v==="subtract"?C.red:C.accent)} onClick={() => setFundForm(f=>({...f,action:v}))}>{l}</button>
+              ))}
+            </div>
+            <div style={s.fmGrp}><label style={s.lbl}>Amount (KES)</label><input style={s.input} type="number" placeholder="0.00" value={fundForm.amount} onChange={e => setFundForm(f=>({...f,amount:e.target.value}))} /></div>
+            <button style={s.btn()} onClick={handleFundUpdate}>Update Fund</button>
+          </div>
+          {FUNDS.map(f => (
+            <div key={f} style={s.fundCard}>
+              <div>
+                <div style={{ fontSize:13, fontWeight:600, color:C.text }}>{fundIcons[f]} {f}</div>
+                <div style={{ fontSize:11, color:C.muted, marginTop:2 }}>{totalFunds>0?((fundBalances[f]/totalFunds)*100).toFixed(1):0}% of total</div>
+                <div style={s.bar}><div style={s.barFill(totalFunds>0?(fundBalances[f]/totalFunds)*100:0,C.accent)} /></div>
+              </div>
+              <div style={{ fontSize:16, fontWeight:800, color:C.accent }}>{fmt(fundBalances[f])}</div>
+            </div>
+          ))}
+          <div style={{ ...s.fundCard, background:C.accentDim, border:`1px solid ${C.accent}44` }}>
+            <div style={{ fontSize:13, fontWeight:600 }}>💰 Total Assets</div>
+            <div style={{ fontSize:20, fontWeight:800, color:C.accent }}>{fmt(totalFunds)}</div>
+          </div>
+        </div>
+      )}
+
+      {/* ── BUDGETS ── */}
+      {view === "budgets" && (
+        <div style={s.page}>
+          <div style={s.card}>
+            <div style={{ fontSize:16, fontWeight:700, marginBottom:4 }}>Set Monthly Budget</div>
+            <div style={{ fontSize:12, color:C.muted, marginBottom:16 }}>Cap spending per category for the current month</div>
+            <div style={s.fmGrp}><label style={s.lbl}>Category</label><select style={s.select} value={budgetForm.category} onChange={e => setBudgetForm(f=>({...f,category:e.target.value}))}>{CATEGORIES.expense.map(c=><option key={c}>{c}</option>)}</select></div>
+            <div style={s.fmGrp}><label style={s.lbl}>Monthly Cap (KES)</label><input style={s.input} type="number" placeholder="0.00" value={budgetForm.amount} onChange={e => setBudgetForm(f=>({...f,amount:e.target.value}))} /></div>
+            <button style={s.btn()} onClick={handleSetBudget}>Save Budget</button>
+          </div>
+
+          {Object.keys(budgets).length === 0 ? (
+            <div style={{ textAlign:"center", padding:"40px 20px", color:C.muted }}>
+              <div style={{ fontSize:36, marginBottom:8 }}>🎯</div>
+              <div>No budgets set yet</div>
+            </div>
+          ) : Object.entries(budgets).map(([cat, cap]) => {
+            const spent = monthSpendByCategory[cat] || 0;
+            const pct = Math.min(100, (spent/cap)*100);
+            const over = spent > cap;
+            return (
+              <div key={cat} style={s.card}>
+                <div style={{ display:"flex", justifyContent:"space-between", marginBottom:6 }}>
+                  <span style={{ fontSize:13, fontWeight:600 }}>{categoryIcons[cat]||"•"} {cat}</span>
+                  <button style={s.delBtn} onClick={() => removeBudget(cat)}>×</button>
+                </div>
+                <div style={{ fontSize:11, color:over?C.red:C.muted, marginBottom:6 }}>
+                  {fmt(spent)} of {fmt(cap)} this month{over ? " — over budget" : ""}
+                </div>
+                <div style={s.bar}><div style={s.barFill(pct, over?C.red:C.accent)} /></div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ── HISTORY ── */}
+      {view === "history" && (
+        <div style={s.page}>
+          <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:12 }}>
+            <div style={{ fontSize:12, color:C.muted }}>{filteredTx.length} transaction{filteredTx.length!==1?"s":""}</div>
+            <button style={s.exportBtn} onClick={exportCSV}>⬇ Export CSV</button>
+          </div>
+          <div style={s.typeRow}>
+            {[["all","All"],["income","Income"],["expense","Expense"]].map(([v,l]) => (
+              <button key={v} style={s.typeBtn(filterType===v,v==="expense"?C.red:C.accent)} onClick={() => setFilterType(v)}>{l}</button>
+            ))}
+          </div>
+          {filteredTx.length === 0 ? (
+            <div style={{ textAlign:"center", padding:"50px 20px", color:C.muted }}>
+              <div style={{ fontSize:40, marginBottom:8 }}>🔍</div>
+              <div>No transactions found</div>
+            </div>
+          ) : filteredTx.map(tx => (
+            <div key={tx.id} style={{ ...s.card, display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:8, cursor:"pointer" }} onClick={() => startEdit(tx)}>
+              <div style={s.txLeft}>
+                <div style={s.txIcon(tx.type)}>{categoryIcons[tx.category]||"•"}</div>
+                <div>
+                  <div style={s.txName}>{tx.category}</div>
+                  <div style={s.txDate}>{tx.date} · {tx.fund}</div>
+                  {tx.note&&<div style={{ fontSize:11, color:C.muted, marginTop:1 }}>{tx.note}</div>}
+                </div>
+              </div>
+              <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+                <div style={s.txAmt(tx.type)}>{tx.type==="income"?"+":"-"}{fmt(tx.amount)}</div>
+                <button style={s.delBtn} onClick={(e) => { e.stopPropagation(); deleteTransaction(tx.id); }}>×</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {toast && (
+        <div style={s.toast(toast.color)}>
+          <span>{toast.msg}</span>
+          {toast.action && <button style={s.toastUndo} onClick={() => { toast.action(); setToast(null); }}>Undo</button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App />);
+</script>
+</body>
+</html>
